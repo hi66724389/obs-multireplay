@@ -15,8 +15,10 @@ SPDX-License-Identifier: GPL-2.0-or-later
 #include "plugin-support.h"
 #include "project-name.hpp"
 #include "replay-channel.hpp"
+#include "mv-camera-source.hpp"
 #include "segment-index.hpp"
 #include "version-compare.hpp"
+#include "world-timecode.hpp"
 
 #include <util/platform.h>
 
@@ -88,9 +90,13 @@ bool enumVideoSources(void *param, obs_source_t *source)
 	if ((flags & OBS_SOURCE_VIDEO) == 0)
 		return true;
 
+	const char *id = obs_source_get_id(source);
+	if (isInternalOutputSourceId(id))
+		return true;
+
 	obs_data_t *item = obs_data_create();
 	obs_data_set_string(item, "name", obs_source_get_name(source));
-	obs_data_set_string(item, "id", obs_source_get_id(source));
+	obs_data_set_string(item, "id", id ? id : "");
 	obs_data_set_string(item, "uuid", obs_source_get_uuid(source));
 	obs_data_array_push_back(ctx->array, item);
 	obs_data_release(item);
@@ -852,6 +858,9 @@ void ReplayCore::setConfig(const Config &cfg)
 		config_.eventIdDigits = std::clamp(config_.eventIdDigits, 1, 8);
 		config_.eventListCount =
 			std::clamp(config_.eventListCount, 1, kEventLists);
+		config_.worldTimeMode = std::clamp(
+			config_.worldTimeMode, kWorldTimeModeMin,
+			kWorldTimeModeMax);
 		config_.preRollMs = std::max(0, config_.preRollMs);
 		config_.postRollMs = std::max(0, config_.postRollMs);
 	}
@@ -863,6 +872,9 @@ void ReplayCore::setConfig(const Config &cfg)
 	EventStore::instance().setRollNs((int64_t)cfg.preRollMs * 1000000,
 					 (int64_t)cfg.postRollMs * 1000000);
 	saveConfig();
+	// Ensure named "MultiReplay - MV Cam 1..8" inputs exist for every
+	// configured camera slot (including newly configured cameras).
+	MvCameraManager::instance().ensureSourcesForConfigAsync(getConfig());
 	// Filters must know the new path even before the next REC press.
 	if (!recording_) {
 		reapplyFilterSettings();
@@ -1242,6 +1254,7 @@ bool ReplayCore::openProject(const std::string &folderName,
 	// this happens with nothing recording — which is the whole point.
 	restartSegmentIndex(path);
 	reapplyFilterSettings(); // redirect Branch Output path to project folder
+	MvCameraManager::instance().ensureSourcesForConfigAsync(getConfig());
 	obs_log(LOG_INFO, "Project opened: %s", path.c_str());
 	return true;
 }
@@ -1413,6 +1426,10 @@ void ReplayCore::loadConfigFile(const char *path, bool projectScoped)
 	if (!projectScoped && obs_data_has_user_value(data, "tableDensity"))
 		config_.tableDensity =
 			(int)obs_data_get_int(data, "tableDensity");
+	if (!projectScoped && obs_data_has_user_value(data, "worldTimeMode"))
+		config_.worldTimeMode = std::clamp(
+			(int)obs_data_get_int(data, "worldTimeMode"),
+			kWorldTimeModeMin, kWorldTimeModeMax);
 	if (obs_data_has_user_value(data, "eventListCount"))
 		config_.eventListCount =
 			(int)obs_data_get_int(data, "eventListCount");
@@ -1566,6 +1583,7 @@ void ReplayCore::saveConfigFile(const char *path) const
 	obs_data_set_bool(data, "showMultiview", config_.showMultiview);
 	obs_data_set_int(data, "uiTheme", config_.uiTheme);
 	obs_data_set_int(data, "tableDensity", config_.tableDensity);
+	obs_data_set_int(data, "worldTimeMode", config_.worldTimeMode);
 	obs_data_set_int(data, "eventListCount", config_.eventListCount);
 	obs_data_set_bool(data, "verboseLog", config_.verboseLog);
 	obs_data_set_string(data, "recFormat", config_.recFormat.c_str());

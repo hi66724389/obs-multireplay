@@ -34,6 +34,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #include "packet-tap.hpp"
 #include "playback-coordinator.hpp"
 #include "replay-channel.hpp"
+#include "mv-camera-source.hpp"
 #include "selftest.hpp"
 #include "branch-output-install.hpp"
 #include "updater.hpp"
@@ -120,6 +121,13 @@ void onFrontendEvent(enum obs_frontend_event event, void *)
 				(multireplay::Which)i)
 				.clearDip();
 		}
+		// Adopt or create named "MultiReplay - MV Cam 1..8" inputs for
+		// every configured camera slot so they are immediately usable
+		// via OBS "Add Existing".
+		multireplay::MvCameraManager::instance().setSceneCollectionReady(
+			true);
+		multireplay::MvCameraManager::instance().ensureSourcesForConfig(
+			multireplay::ReplayCore::instance().getConfig());
 		// No-op unless OBS_MULTIREPLAY_SELFTEST is set.
 		multireplay::maybeRunSelfTest();
 		return;
@@ -157,6 +165,7 @@ void onFrontendEvent(enum obs_frontend_event event, void *)
 				(multireplay::Which)i)
 				.releaseMusic();
 		}
+		multireplay::MvCameraManager::instance().releaseAllSources();
 	}
 }
 } // namespace
@@ -184,9 +193,10 @@ bool obs_module_load(void)
 	multireplay::Updater::instance().collectInstallResult();
 
 	// Register the packet-tap output types before anything can arm them,
-	// and the replay source type before a scene collection can reference it.
+	// and the replay source types before a scene collection can reference them.
 	multireplay::PacketTap::instance().load();
 	multireplay::ReplayChannel::instance().load();
+	multireplay::MvCameraManager::instance().load();
 
 	obs_frontend_add_event_callback(onFrontendEvent, nullptr);
 
@@ -275,6 +285,7 @@ void obs_module_unload(void)
 	for (int i = 0; i < multireplay::kChannels; i++)
 		multireplay::ReplayChannel::instance((multireplay::Which)i)
 			.unload();
+	multireplay::MvCameraManager::instance().unload();
 	multireplay::ExportManager::instance().shutdown();
 	multireplay::SegmentIndex::instance().stop();
 	multireplay::HealthMonitor::instance().shutdown();

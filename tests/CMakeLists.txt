@@ -106,3 +106,13 @@ mr_add_test(obs-multireplay-error-locale-tests error_locale "${MR_TESTS}/error_l
 # Panel-mode / tile arithmetic, extracted from dock-layout so the standalone
 # suite can check the sizes without Qt (spec DD-008).
 mr_add_test(obs-multireplay-dock-metrics-tests dock_metrics "${MR_TESTS}/dock_metrics_test.cpp")
+
+# World-timecode (wall-clock) conversion and formatting: Local/UTC/Dual/Off,
+# half-hour timezone offsets, post-reboot negative masterNs, and kNoInstant /
+# unseated epoch boundaries.
+mr_add_test(obs-multireplay-world-timecode-tests world_timecode "${MR_TESTS}/world_timecode_test.cpp")
+
+# Independent MV camera OBS source helpers: camera naming/clamping, internal
+# source exclusion, deduplicated feed demand with hidden Dock Monitors,
+# drag-scrub throttle, and non-zero cached dimension fallback.
+mr_add_test(obs-multireplay-mv-camera-logic-tests mv_camera_logic "${MR_TESTS}/mv_camera_logic_test.cpp")

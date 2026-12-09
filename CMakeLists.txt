@@ -117,6 +117,12 @@ target_sources(
     src/replay-decoder.hpp
     src/replay-channel.cpp
     src/replay-channel.hpp
+    # Independent MV camera OBS sources (Cam 1..8) + pure helpers
+    src/mv-camera-logic.hpp
+    src/mv-camera-source.cpp
+    src/mv-camera-source.hpp
+    # World timecode (wall-clock) reference formatting
+    src/world-timecode.hpp
     # Checking for, fetching and staging a newer build. The comparison it turns
     # on is pure and unit tested (version-compare.hpp): whether 1.0.0 beats
     # 1.0.0-beta2 cannot be tested by running the plugin.

@@ -953,7 +953,10 @@ KeyBlock *MultiReplayDock::buildTransport()
 			auto &pcw = PlaybackCoordinator::instance(w);
 			auto &chw = ReplayChannel::instance(w);
 			if (chw.playing()) {
-				pcw.setPaused(!chw.paused());
+				const bool nextPaused = !chw.paused();
+				pcw.setPaused(nextPaused);
+				if (w == activeChannel_)
+					setTileFeedsPaused(nextPaused);
 				continue;
 			}
 			// NOTHING RUNNING, AND THE BAR IS ON FOOTAGE NOBODY
@@ -1250,14 +1253,28 @@ QWidget *MultiReplayDock::buildBottomBar()
 	// on this dock's displayDurNs_ and playhead), so it only asks.
 	connect(seek_, &SeekBar::zoomMenuRequested, this,
 		&MultiReplayDock::showZoomMenu);
+	scrubPreviewTimer_ = new QTimer(this);
+	scrubPreviewTimer_->setSingleShot(true);
+	connect(scrubPreviewTimer_, &QTimer::timeout, this, [this]() {
+		if (seekDragging_)
+			previewScrubFraction(seekDragFrac_);
+	});
 	connect(seek_, &SeekBar::scrubStateChanged, this,
-		[this](bool dragging) { seekDragging_ = dragging; });
+		[this](bool dragging) {
+			seekDragging_ = dragging;
+			if (dragging) {
+				scrubThrottle_.reset();
+			} else if (scrubPreviewTimer_) {
+				scrubPreviewTimer_->stop();
+			}
+		});
 	// Where the drag is, printed ON the bar — the only place it is printed now,
-	// and the place the operator's eye is while he drags.
+	// and the place the operator's eye is while he drags. Also drives a
+	// throttled live preview cue on the main bay and all MV camera feeds.
 	connect(seek_, &SeekBar::scrubMoved, this, [this](double frac) {
-		seek_->setOverlayText(
-			formatTc((int64_t)(frac * (double)displayDurNs_)) +
-			"  /  " + formatTc(displayDurNs_));
+		seekDragFrac_ = std::clamp(frac, 0.0, 1.0);
+		updateSeekOverlay();
+		previewScrubFraction(seekDragFrac_);
 	});
 	connect(seek_, &SeekBar::seekRequested, this,
 		[this](double frac) { seekToFraction(frac); });

@@ -213,6 +213,10 @@ struct Config {
 	// setting drives the INPUT metrics in the style sheet and the row follows.
 	// Changing one without the other is what "the text looks cut" was.
 	int tableDensity = 0;
+	// WORLD TIME REFERENCE (Settings ▸ Interface). 0 = Local (default),
+	// 1 = UTC, 2 = Local + UTC, 3 = Off. GLOBAL, like uiTheme/tableDensity:
+	// how timecodes are presented is an operator preference, not a match fact.
+	int worldTimeMode = 0;
 	// the reference controller event-id digits (default 4): ids are shown zero-padded to this
 	// width, so they stay the same length all match long and can be called out
 	// loud ("play 0142") without counting characters.

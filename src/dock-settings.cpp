@@ -1239,6 +1239,20 @@ void MultiReplayDock::openSettings()
 	density->setToolTip(obs_module_text("Dock.RowsHint"));
 	uiPage->addRow(obs_module_text("Dock.Rows"), density);
 
+	section(uiPage, "Dock.SecWorldTime");
+
+	auto *worldTime = new QComboBox(&dlg);
+	worldTime->addItem(obs_module_text("Dock.WorldTimeLocal"), 0);
+	worldTime->addItem(obs_module_text("Dock.WorldTimeUtc"), 1);
+	worldTime->addItem(obs_module_text("Dock.WorldTimeDual"), 2);
+	worldTime->addItem(obs_module_text("Dock.WorldTimeOff"), 3);
+	{
+		const int idx = worldTime->findData(cfg.worldTimeMode);
+		worldTime->setCurrentIndex(idx >= 0 ? idx : 0);
+	}
+	worldTime->setToolTip(obs_module_text("Dock.WorldTimeHint"));
+	uiPage->addRow(obs_module_text("Dock.WorldTime"), worldTime);
+
 	// ── Advanced ──────────────────────────────────────────────────────
 	QFormLayout *advPage = addPage("Dock.SetAdvanced", "Dock.SetAdvancedBlurb");
 	section(advPage, "Dock.SecEncoder");
@@ -1647,6 +1661,7 @@ void MultiReplayDock::openSettings()
 	cfg.showMultiview = multiview->isChecked();
 	cfg.uiTheme = theme->currentData().toInt();
 	cfg.tableDensity = density->currentData().toInt();
+	cfg.worldTimeMode = worldTime->currentData().toInt();
 	for (int i = 0; i < kMaxCameras; i++) {
 		cfg.cameras[i].sourceName =
 			camCombos[i]->currentData().toString().toStdString();
