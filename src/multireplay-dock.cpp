@@ -22,6 +22,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
 #include "packet-tap.hpp"
 #include "playback-coordinator.hpp"
 #include "export.hpp"
+#include "mv-camera-source.hpp"
 #include "replay-channel.hpp"
 #include "segment-index.hpp"
 #include "plugin-support.h"
@@ -2446,52 +2447,77 @@ void MultiReplayDock::refreshTileSources()
 	for (int i = 0; i < kMaxCameras; i++)
 		srcNames[i] = cfg.cameras[i].sourceName;
 	const auto canonical = canonicalCameraIndices(srcNames);
+	auto &mvMgr = MvCameraManager::instance();
+	const auto mvActive = mvMgr.activeSourceMask();
 	// LIVE OR REVIEW — the same question the big preview asks, and the same
 	// answer.
 	//
-	// Following live, a tile is a confidence monitor: that camera as it is
-	// now. Out of follow-live — the operator has cued a row, played an event
-	// or moved the bar — a tile still showing the camera as it is NOW is worse
-	// than a black rectangle, because it reads as the footage of the moment
-	// being reviewed and is not. So it shows that moment on its own lens,
-	// which is what the boxes are for: choosing the angle before the replay
-	// goes up.
+	// Following live, a tile (and its independent MV Cam OBS source) mirrors
+	// the live camera. Out of follow-live — the operator has cued a row,
+	// played an event or moved the bar — every angle shows that reviewed
+	// moment from its canonical preview feed.
 	const bool live = ReplayCore::instance().followLive();
 	tilesLive_ = live;
+
+	// Resolve each camera slot ONCE when either its dock tile is visible OR
+	// an independent multireplay_mv_camera OBS source exists for it.
+	std::array<obs_source_t *, kMaxCameras> resolvedCam{};
+	for (int cam = 0; cam < kMaxCameras; cam++) {
+		const bool tileVis = cam < kMaxPreviewTiles &&
+				     tiles_[cam].box &&
+				     tiles_[cam].box->isVisible() &&
+				     tiles_[cam].cam0 == cam;
+		const bool wantMv = mvActive[cam];
+		if (!tileVis && !wantMv) {
+			mvMgr.setPublishedTarget(cam, nullptr);
+			continue;
+		}
+
+		obs_source_t *target = nullptr;
+		if (live) {
+			const std::string &nm = cfg.cameras[cam].sourceName;
+			if (!nm.empty()) {
+				target = obs_get_source_by_name(nm.c_str());
+				if (target &&
+				    isInternalOutputSourceId(
+					    obs_source_get_id(target))) {
+					obs_source_release(target);
+					target = nullptr;
+				}
+			}
+		} else {
+			const int owner = canonical[cam];
+			if (owner < (int)tileFeed_.size() && tileFeed_[owner] &&
+			    tileFeedHadPicture_[owner]) {
+				target = tileFeed_[owner]->acquireSource();
+			}
+		}
+
+		if (wantMv) {
+			mvMgr.setPublishedTarget(
+				cam, target ? obs_source_get_ref(target)
+					    : nullptr);
+		} else {
+			mvMgr.setPublishedTarget(cam, nullptr);
+		}
+
+		if (tileVis) {
+			resolvedCam[cam] = target;
+		} else if (target) {
+			obs_source_release(target);
+		}
+	}
+
 	for (int i = 0; i < kMaxPreviewTiles; i++) {
 		PreviewTile &t = tiles_[i];
 		obs_source_t *next = nullptr;
-		// A hidden tile publishes nothing: its display is disabled anyway
-		// (OBSQTDisplay disables on QEvent::Hide), and holding a reference
-		// to a source nobody is drawing keeps it alive for no reason.
 		if (t.box && t.box->isVisible()) {
 			if (t.cam0 < 0) {
 				if (previewHasContent_)
-					next = chan()
-						       .acquireSource();
-			} else if (live) {
-				const std::string &nm =
-					cfg.cameras[t.cam0].sourceName;
-				if (!nm.empty())
-					next = obs_get_source_by_name(nm.c_str());
+					next = chan().acquireSource();
 			} else if (t.cam0 < kMaxCameras) {
-				// Redirected through the owning slot (see the note
-				// above): a duplicate camera has no feed of its own.
-				const int owner = canonical[t.cam0];
-				if (owner < (int)tileFeed_.size() &&
-				    tileFeed_[owner]) {
-					// The STICKY flag, not the feed's hasPosition().
-					// "Has this feed ever shown a picture" is the
-					// question; hasPosition() answers "has THIS clip
-					// pushed a frame yet", and play() zeroes the
-					// stats at the start of every clip — so asking it
-					// blacked the tile out at every cue and left it
-					// black until the next 4 Hz beat. See
-					// tileFeedHadPicture_.
-					if (tileFeedHadPicture_[owner])
-						next = tileFeed_[owner]
-							       ->acquireSource();
-				}
+				next = resolvedCam[t.cam0];
+				resolvedCam[t.cam0] = nullptr;
 			}
 		}
 		obs_source_t *prev = nullptr;
@@ -2506,6 +2532,9 @@ void MultiReplayDock::refreshTileSources()
 		if (prev)
 			obs_source_release(prev);
 	}
+	for (obs_source_t *leftover : resolvedCam)
+		if (leftover)
+			obs_source_release(leftover);
 }
 
 // ---------------------------------------------------------------------------
@@ -2516,55 +2545,33 @@ void MultiReplayDock::ensureTileFeeds()
 {
 	const Config cfg = ReplayCore::instance().getConfig();
 
-	// Which slot owns the feed for its source (camera-dedup.hpp). Several
-	// slots pointed at one physical source is the same picture, and
-	// decoding it once per slot — eight independent ReplayChannel
-	// instances, eight decode threads racing each other — is exactly what
-	// made the tiles desynchronise: each caught up with a newly cued clip
-	// at its own pace, so for a while some tiles still showed the
-	// PREVIOUS event's last frame while others already showed the new
-	// one. Only the canonical slot gets a feed; refreshTileSources() reads
-	// a duplicate's picture from the canonical slot's feed instead, which
-	// is not just the same footage but the very same decoded texture — so
-	// duplicate tiles cannot show anything but each other, in lockstep.
+	// Which slot owns the feed for its source (camera-dedup.hpp). Only the
+	// canonical slot gets a feed; duplicate slots share the canonical slot's
+	// decoded texture in lockstep.
 	std::array<std::string, kMaxCameras> srcNames{};
-	for (int i = 0; i < kMaxCameras; i++)
+	std::array<bool, kMaxCameras> configured{};
+	std::array<bool, kMaxCameras> tileVisible{};
+	for (int i = 0; i < kMaxCameras; i++) {
 		srcNames[i] = cfg.cameras[i].sourceName;
+		configured[i] = !cfg.cameras[i].sourceName.empty();
+		tileVisible[i] = i < kMaxPreviewTiles && tiles_[i].box &&
+				 tiles_[i].box->isVisible();
+	}
 	const auto canonical = canonicalCameraIndices(srcNames);
+	const auto mvActive = MvCameraManager::instance().activeSourceMask();
 
-	// A feed exists for a camera the operator has configured AND whose
-	// tile is on screen. Monitors off, the multiview switched off, an
-	// unconfigured slot: no feed, no decoder, no source. That is the
-	// whole cost control, and it is the same one the tiles themselves
-	// already use.
-	std::array<bool, kMaxCameras> wanted{};
-	for (int cam = 0; cam < kMaxCameras; cam++)
-		wanted[cam] = !cfg.cameras[cam].sourceName.empty() &&
-			      cam < kMaxPreviewTiles && tiles_[cam].box &&
-			      tiles_[cam].box->isVisible();
+	// A canonical feed is wanted whenever its slot (or any duplicate sharing
+	// its source) is configured AND either its dock tile is visible OR an
+	// independent multireplay_mv_camera OBS source exists for it — so hiding
+	// Dock Monitors / showMultiview never starves OBS MV Cam sources.
+	const auto feedWanted = computeWantedFeeds(configured, tileVisible,
+						   mvActive, canonical);
 
 	for (int cam = 0; cam < (int)tileFeed_.size(); cam++) {
-		if (cam < kMaxCameras && canonical[cam] != cam) {
-			// A duplicate slot never gets a feed of its own.
-			tileFeed_[cam].reset();
-			tileFeedHadPicture_[cam] = false;
+		const bool want = cam < kMaxCameras && feedWanted[cam];
+		if (want == (bool)tileFeed_[cam])
 			continue;
-		}
-
-		// The canonical slot's feed is wanted if its OWN tile wants one,
-		// or a duplicate slot sharing its source does — the lens is still
-		// on screen even if it is the duplicate's box that shows it.
-		bool feedWanted = cam < kMaxCameras && wanted[cam];
-		if (!feedWanted && cam < kMaxCameras)
-			for (int j = 0; j < kMaxCameras; j++)
-				if (canonical[j] == cam && wanted[j]) {
-					feedWanted = true;
-					break;
-				}
-
-		if (feedWanted == (bool)tileFeed_[cam])
-			continue;
-		if (!feedWanted) {
+		if (!want) {
 			// Destroying it stops and joins its worker; the private
 			// input goes with it.
 			tileFeed_[cam].reset();
@@ -2651,15 +2658,19 @@ void MultiReplayDock::cueTiles(int64_t inNs, int64_t outNs, int speedPct,
 	int64_t effectiveMaxNs = kTileReviewMaxNs;
 	const Config tileCfg = ReplayCore::instance().getConfig();
 	std::array<std::string, kMaxCameras> tileSrcNames{};
-	for (int i = 0; i < kMaxCameras; i++)
+	std::array<bool, kMaxCameras> tileConfigured{};
+	std::array<bool, kMaxCameras> tileVisible{};
+	for (int i = 0; i < kMaxCameras; i++) {
 		tileSrcNames[i] = tileCfg.cameras[i].sourceName;
+		tileConfigured[i] = !tileCfg.cameras[i].sourceName.empty();
+		tileVisible[i] = i < kMaxPreviewTiles && tiles_[i].box &&
+				 tiles_[i].box->isVisible();
+	}
 	const auto tileCanonical = canonicalCameraIndices(tileSrcNames);
-	int activeFeeds = 0;
-	for (int cam = 0; cam < kMaxCameras; cam++)
-		if (!tileCfg.cameras[cam].sourceName.empty() &&
-		    cam < kMaxPreviewTiles && tiles_[cam].box &&
-		    tiles_[cam].box->isVisible() && tileCanonical[cam] == cam)
-			activeFeeds++;
+	const auto tileMvActive = MvCameraManager::instance().activeSourceMask();
+	const auto tileFeedWanted = computeWantedFeeds(
+		tileConfigured, tileVisible, tileMvActive, tileCanonical);
+	const int activeFeeds = countActiveFeeds(tileFeedWanted);
 	if (activeFeeds > 0) {
 		const int64_t bytesPerSec =
 			(int64_t)(tileCfg.videoBitrateKbps +
@@ -2676,19 +2687,29 @@ void MultiReplayDock::cueTiles(int64_t inNs, int64_t outNs, int speedPct,
 	}
 	outNs = std::min(outNs, inNs + effectiveMaxNs);
 	const int pct = std::clamp(speedPct > 0 ? speedPct : 100, 5, 400);
+	bool missingFeed = false;
+	for (int cam = 0; cam < kMaxCameras && cam < (int)tileFeed_.size();
+	     cam++) {
+		if (tileFeedWanted[cam] && !tileFeed_[cam]) {
+			missingFeed = true;
+			break;
+		}
+	}
 	// CALLED FROM poll(), thirty times a second. Re-issuing the same cue would
-	// restart every feed on every tick — eight decoders started and joined
-	// thirty times a second, which is not slow, it is a dock that never shows
-	// a picture.
-	if (inNs == tileCueInNs_ && outNs == tileCueOutNs_ &&
-	    pct == tileCueSpeedPct_ && dir == tileCueDir_ &&
-	    maxFrames == tileCueMaxFrames_)
+	// restart every feed on every tick. If ONLY speed changed on the active
+	// clip (live speed adjustment), re-speed in place without restarting!
+	if (!missingFeed && inNs == tileCueInNs_ && outNs == tileCueOutNs_ &&
+	    dir == tileCueDir_ && maxFrames == tileCueMaxFrames_) {
+		if (pct != tileCueSpeedPct_)
+			setTileFeedsSpeedPct(pct);
 		return;
+	}
 	tileCueInNs_ = inNs;
 	tileCueOutNs_ = outNs;
 	tileCueSpeedPct_ = pct;
 	tileCueDir_ = dir;
 	tileCueMaxFrames_ = maxFrames;
+	lastTilesPaused_ = false;
 
 	ensureTileFeeds();
 	for (int cam = 0; cam < (int)tileFeed_.size(); cam++) {
@@ -2713,6 +2734,35 @@ void MultiReplayDock::cueTiles(int64_t inNs, int64_t outNs, int speedPct,
 	}
 }
 
+void MultiReplayDock::setTileFeedsPaused(bool paused)
+{
+	lastTilesPaused_ = paused;
+	for (auto &f : tileFeed_)
+		if (f)
+			f->setPaused(paused);
+}
+
+void MultiReplayDock::setTileFeedsSpeedPct(int pct)
+{
+	const int clamped = std::clamp(pct, 5, 400);
+	tileCueSpeedPct_ = clamped;
+	for (auto &f : tileFeed_)
+		if (f)
+			f->setSpeedPct(clamped);
+}
+
+void MultiReplayDock::stopTileFeeds()
+{
+	for (auto &f : tileFeed_)
+		if (f)
+			f->stop();
+	lastTilesPaused_ = false;
+	tileCueInNs_ = kNoInstant;
+	tileCueOutNs_ = kNoInstant;
+	tileCueSpeedPct_ = 0;
+	tileCueMaxFrames_ = 0;
+}
+
 void MultiReplayDock::releaseTileFeeds()
 {
 	for (auto &f : tileFeed_)
@@ -2722,6 +2772,8 @@ void MultiReplayDock::releaseTileFeeds()
 	tileCueOutNs_ = kNoInstant;
 	tileCueSpeedPct_ = 0;
 	tileCueDir_ = ReplayChannel::Direction::Forward;
+	tileCueMaxFrames_ = 0;
+	lastTilesPaused_ = false;
 }
 
 MultiReplayDock::MultiviewState MultiReplayDock::multiviewState() const
@@ -2817,6 +2869,7 @@ int MultiReplayDock::heldSourceRefs() const
 	std::lock_guard<std::mutex> lk(tileMutex_);
 	for (obs_source_t *s : tileSource_)
 		n += s ? 1 : 0;
+	n += MvCameraManager::instance().heldTargetRefs();
 	return n;
 }
 
@@ -2886,6 +2939,9 @@ void MultiReplayDock::dropPreviewRefs()
 			if (s)
 				obs_source_release(s);
 	}
+	// Release all published MV Cam targets BEFORE destroying tileFeed_ so no
+	// published pointer outlives its feed or OBS scene data cleanup.
+	MvCameraManager::instance().clearPublishedTargets();
 	// ...and the angle FEEDS, which own private inputs of their own. Same
 	// reason and the same deadline: this runs on the way out of a scene
 	// collection and on exit, and anything still alive at that moment is
@@ -3559,6 +3615,7 @@ void MultiReplayDock::stopPlayback()
 	// back in Program when the sequence had taken it.
 	for (Which w : targetChannels())
 		PlaybackCoordinator::instance(w).stopEvents();
+	stopTileFeeds();
 }
 
 void MultiReplayDock::playSelected()
@@ -3770,6 +3827,7 @@ void MultiReplayDock::applyReplaySpeed(int pct)
 	// Default speed for every angle without an override — the coordinator
 	// resolves it when it builds the queue, including for the hotkeys.
 	speedPct_ = std::clamp(pct, 5, 200);
+	bool respeededActive = false;
 	for (Which w : targetChannels()) {
 		PlaybackCoordinator::instance(w).setDefaultSpeedPct(speedPct_);
 		// LIVE if something is playing: the clip carries on from the frame
@@ -3777,8 +3835,12 @@ void MultiReplayDock::applyReplaySpeed(int pct)
 		// which threw away the very thing the operator was looking at — and
 		// with the dial applying on every step of a drag, restarting would
 		// have made the control unusable rather than merely annoying.
-		PlaybackCoordinator::instance(w).setLiveSpeedPct(speedPct_);
+		if (PlaybackCoordinator::instance(w).setLiveSpeedPct(speedPct_) &&
+		    w == activeChannel_)
+			respeededActive = true;
 	}
+	if (respeededActive)
+		setTileFeedsSpeedPct(speedPct_);
 	// AND WHEN NOTHING IS PLAYING, IT ONLY SETS THE SPEED. Choosing 25% before
 	// a replay is choosing how the next one will run, not asking for one now:
 	// starting a clip off a preset key put footage on air (with "In output" on,

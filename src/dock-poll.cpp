@@ -29,8 +29,10 @@ translation units keeps each concern reviewable on its own.
 #include "packet-tap.hpp"
 #include "playback-coordinator.hpp"
 #include "export.hpp"
+#include "mv-camera-source.hpp"
 #include "replay-channel.hpp"
 #include "segment-index.hpp"
+#include "world-timecode.hpp"
 #include "plugin-support.h"
 
 #include <obs-module.h>
@@ -369,19 +371,7 @@ void MultiReplayDock::updateChannelStrip()
 	// Not the clip state (that is the band above). Position and length of the
 	// recorded timeline, which is the thing this bar actually controls.
 	if (seek_) {
-		// "How far in" means how much FOOTAGE is behind the playhead, so
-		// the number on the bar and the length beside it are the same
-		// kind of quantity even when the session has pauses in it.
-		const int64_t rel =
-			!timeline_.empty() && playheadNs_ != kNoInstant
-				? timeline_.footageBefore(playheadNs_)
-				: ((timelineStartNs_ != kNoInstant &&
-				    playheadNs_ != kNoInstant &&
-				    playheadNs_ > timelineStartNs_)
-					   ? playheadNs_ - timelineStartNs_
-					   : 0);
-		seek_->setOverlayText(shortTc(rel) + "  /  " +
-				      shortTc(displayDurNs_));
+		updateSeekOverlay();
 		// The bar needs the LENGTH, not just the fraction: the graduations
 		// are computed from it, and a fraction cannot say whether the bar
 		// spans forty seconds or two hours.
@@ -401,8 +391,130 @@ void MultiReplayDock::updateChannelStrip()
 	}
 }
 
+int64_t MultiReplayDock::instantForFraction(double frac) const
+{
+	if (timelineStartNs_ == kNoInstant || displayDurNs_ <= 0)
+		return kNoInstant;
+	frac = std::clamp(frac, 0.0, 1.0);
+	return timeline_.empty()
+		       ? timelineStartNs_ +
+				 (int64_t)(frac * (double)displayDurNs_)
+		       : timeline_.instantAt(frac);
+}
+
+void MultiReplayDock::updateSeekOverlay()
+{
+	if (!seek_)
+		return;
+	auto shortTc = [](int64_t ns) {
+		if (ns < 0)
+			ns = 0;
+		const int64_t cs = ns / 10000000; // centiseconds
+		return QString::asprintf("%02d:%02d.%02d", (int)(cs / 6000),
+					 (int)((cs / 100) % 60), (int)(cs % 100));
+	};
+
+	int64_t rel = 0;
+	int64_t masterNs = playheadNs_;
+	if (seekDragging_ && displayDurNs_ > 0) {
+		rel = (int64_t)(seekDragFrac_ * (double)displayDurNs_);
+		masterNs = instantForFraction(seekDragFrac_);
+	} else {
+		rel = !timeline_.empty() && playheadNs_ != kNoInstant
+			      ? timeline_.footageBefore(playheadNs_)
+			      : ((timelineStartNs_ != kNoInstant &&
+				  playheadNs_ != kNoInstant &&
+				  playheadNs_ > timelineStartNs_)
+					 ? playheadNs_ - timelineStartNs_
+					 : 0);
+	}
+
+	QString overlay = shortTc(rel) + QStringLiteral("  /  ") +
+			  shortTc(displayDurNs_);
+
+	auto &core = ReplayCore::instance();
+	const WorldTimeMode wtMode =
+		worldTimeModeFromInt(core.getConfig().worldTimeMode);
+	if (wtMode != WorldTimeMode::Off && masterNs != kNoInstant) {
+		const std::string wt = formatWorldTimeOverlay(
+			core.sessionEpoch(), masterNs, wtMode);
+		if (!wt.empty()) {
+			overlay += QStringLiteral("   ") + QChar(0x00B7) +
+				   QStringLiteral("   ") +
+				   QString::fromStdString(wt);
+		}
+	}
+	seek_->setOverlayText(overlay);
+}
+
+void MultiReplayDock::previewScrubFraction(double frac)
+{
+	if (timelineStartNs_ == kNoInstant || displayDurNs_ <= 0)
+		return;
+	frac = std::clamp(frac, 0.0, 1.0);
+	const int64_t inNs = instantForFraction(frac);
+	if (inNs == kNoInstant)
+		return;
+
+	constexpr int64_t kDragPreviewWindowNs = 1'000'000'000LL;
+	constexpr int64_t kEndBackoffNs = 200'000'000LL;
+	int64_t cueIn = kNoInstant;
+	int64_t cueOut = kNoInstant;
+	if (!timeline_.empty()) {
+		auto spans = timeline_.spansFrom(inNs, kDragPreviewWindowNs);
+		if (spans.empty())
+			spans = timeline_.spansFrom(inNs - kEndBackoffNs,
+						    kEndBackoffNs);
+		if (spans.empty())
+			return;
+		cueIn = spans.front().startNs;
+		cueOut = spans.front().endNs;
+	} else {
+		const int64_t edge = timelineStartNs_ + displayDurNs_;
+		cueIn = std::min(inNs,
+				 std::max(timelineStartNs_, edge - kEndBackoffNs));
+		cueOut = std::min(edge, cueIn + kDragPreviewWindowNs);
+	}
+	if (cueIn == kNoInstant || cueOut <= cueIn)
+		return;
+
+	const int64_t nowNs = (int64_t)os_gettime_ns();
+	if (!scrubThrottle_.shouldEmit(nowNs, cueIn)) {
+		if (scrubPreviewTimer_ && !scrubPreviewTimer_->isActive())
+			scrubPreviewTimer_->start(
+				(int)(scrubThrottle_.intervalNs / 1'000'000LL));
+		return;
+	}
+	if (scrubPreviewTimer_)
+		scrubPreviewTimer_->stop();
+
+	if (pc().queueActive())
+		pc().stopEvents();
+	prevSequenceActive_ = false;
+	ReplayCore::instance().setFollowLive(false);
+	playheadNs_ = cueIn;
+
+	ensureTileFeeds();
+
+	ReplayChannel::PlayRequest req;
+	req.camIndex = currentAngle1() - 1;
+	req.inNs = cueIn;
+	req.outNs = cueOut;
+	req.speedPct = 100;
+	req.maxFrames = 2;
+	std::string err;
+	chan().play(req, err);
+
+	cueTiles(cueIn, cueOut, 100, ReplayChannel::Direction::Forward,
+		 /*maxFrames*/ 2);
+	if (tilesLive_)
+		refreshTileSources();
+}
+
 void MultiReplayDock::seekToFraction(double frac)
 {
+	if (scrubPreviewTimer_)
+		scrubPreviewTimer_->stop();
 	if (timelineStartNs_ == kNoInstant || displayDurNs_ <= 0)
 		return;
 	frac = std::clamp(frac, 0.0, 1.0);
@@ -482,6 +594,11 @@ void MultiReplayDock::seekToFraction(double frac)
 			"[dock] no footage on angle %d at %lld ms into the "
 			"timeline: %s",
 			currentAngle1(), (long long)relMs, err.c_str());
+	} else {
+		// Start all MV camera feeds in lockstep right away rather than
+		// waiting up to one 33 ms poll tick.
+		cueTiles(ranges.front().first, ranges.front().second, speedPct_,
+			 ReplayChannel::Direction::Forward, /*maxFrames*/ 0);
 	}
 }
 
@@ -1061,6 +1178,11 @@ void MultiReplayDock::poll()
 		//
 		// cueTiles() is a no-op unless the range really moved, which on an
 		// ordinary tick it has not.
+		if (!followLive) {
+			const bool mainPaused = chan.paused();
+			if (mainPaused != lastTilesPaused_)
+				setTileFeedsPaused(mainPaused);
+		}
 		if (!followLive && playSt.active &&
 		    playSt.clipInNs != kNoInstant) {
 			Phase _ph(this, "cueTiles");
@@ -1304,7 +1426,12 @@ void MultiReplayDock::poll()
 	// Same rate as the status line: it only changes when the operator opens
 	// or creates a project, and reading it copies the whole Config.
 	if (refreshStatus) {
-		std::string proj = core.getConfig().currentProjectName;
+		const Config slowCfg = core.getConfig();
+		if (lastWorldTimeMode_ != slowCfg.worldTimeMode) {
+			lastWorldTimeMode_ = slowCfg.worldTimeMode;
+			eventsDirty_ = true;
+		}
+		std::string proj = slowCfg.currentProjectName;
 		if (projectLbl_) {
 			const QString name = QString::fromStdString(proj);
 			const QString shown =
@@ -1745,6 +1872,28 @@ void MultiReplayDock::refreshEvents()
 	// row that does nothing when clicked.
 	auto &tapRef = PacketTap::instance();
 	const Config rowCfg = ReplayCore::instance().getConfig();
+	const WorldTimeMode wtMode = worldTimeModeFromInt(rowCfg.worldTimeMode);
+	lastWorldTimeMode_ = rowCfg.worldTimeMode;
+	const SessionEpoch sessionEpoch = ReplayCore::instance().sessionEpoch();
+	auto cellTimeText = [&](int64_t ns) {
+		const QString rel = relTc(ns);
+		if (!haveOrigin || wtMode == WorldTimeMode::Off ||
+		    ns == kNoInstant)
+			return rel;
+		const std::string wt =
+			formatWorldTimeCompact(sessionEpoch, ns, wtMode);
+		if (wt.empty())
+			return rel;
+		return rel + QStringLiteral(" ") + QChar(0x00B7) +
+		       QStringLiteral(" ") + QString::fromStdString(wt);
+	};
+	auto cellTimeTip = [&](int64_t ns) {
+		if (ns == kNoInstant)
+			return QString();
+		const std::string tip =
+			formatWorldTimeTooltip(sessionEpoch, ns);
+		return tip.empty() ? QString() : QString::fromStdString(tip);
+	};
 	auto footageExists = [&](int64_t ns) {
 		if (SegmentIndex::instance().coversAnyCamera(ns))
 			return true;
@@ -1909,9 +2058,14 @@ void MultiReplayDock::refreshEvents()
 					   ? QString()
 					   : obs_module_text(
 						     "Dock.EventNoFootage"));
-		setRoCell(row, kColIn, relTc(r.tin), mid);
-		setRoCell(row, kColOut,
-			  closed ? relTc(r.tout) : QStringLiteral("--"), mid);
+		QTableWidgetItem *inIt =
+			setRoCell(row, kColIn, cellTimeText(r.tin), mid);
+		inIt->setToolTip(cellTimeTip(r.tin));
+		QTableWidgetItem *outIt = setRoCell(
+			row, kColOut,
+			closed ? cellTimeText(r.tout) : QStringLiteral("--"),
+			mid);
+		outIt->setToolTip(closed ? cellTimeTip(r.tout) : QString());
 		setRoCell(row, kColDur, dur, mid);
 
 		// THE COMMENT, once, in a column of its own. A WIDGET and not an

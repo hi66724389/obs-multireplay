@@ -31,6 +31,8 @@ start.
 #include "timeline-map.hpp"
 // Which (A/B) — the panel drives two channels now.
 #include "replay-channel.hpp"
+// Pure helpers for MV Cam sources & drag-scrub throttling.
+#include "mv-camera-logic.hpp"
 
 namespace multireplay {
 class PlaybackCoordinator;
@@ -956,6 +958,9 @@ private:
 	// construction — see the definition.
 	void moveSelectedEvent(int delta);
 	void seekToFraction(double frac);
+	int64_t instantForFraction(double frac) const;
+	void updateSeekOverlay();
+	void previewScrubFraction(double frac);
 	// One-line transient message in the status area. Used for the things the
 	// operator triggers with a single press (an angle button, a scrub) where a
 	// modal would be worse than the silence it replaces — but silence is what
@@ -1360,6 +1365,9 @@ private:
 	// same cache key, one fetch between them instead of two.
 	void cueTiles(int64_t inNs, int64_t outNs, int speedPct,
 		      ReplayChannel::Direction dir, int maxFrames = 0);
+	void setTileFeedsPaused(bool paused);
+	void setTileFeedsSpeedPct(int pct);
+	void stopTileFeeds();
 	// Get a range ready on every feed WITHOUT showing it. Mirrors what
 	// cueSelected() already does for the bay: cueing is what an operator does
 	// immediately before playing, so the clip the play will want is fetched
@@ -1431,6 +1439,7 @@ private:
 	// the next 4 Hz beat — a quarter of a second of the wrong picture in eight
 	// boxes is the kind of thing an operator sees and cannot name.
 	bool tilesLive_ = true;
+	bool lastTilesPaused_ = false;
 
 	std::array<PreviewTile, kMaxPreviewTiles> tiles_{};
 	std::array<TileCtx, kMaxPreviewTiles> tileCtx_{};
@@ -1519,6 +1528,10 @@ private:
 	QPushButton *stopBtn_ = nullptr;
 	QPushButton *nowBtn_ = nullptr;
 	bool seekDragging_ = false;
+	double seekDragFrac_ = 0.0;
+	DragScrubThrottle scrubThrottle_;
+	QTimer *scrubPreviewTimer_ = nullptr;
+	int lastWorldTimeMode_ = -1;
 
 	// markers. the reference controller's Live is a red toggle BUTTON in the top bar, not a
 	// checkbox down with the marker keys: it is the mode the whole panel is in.
